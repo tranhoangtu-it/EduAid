@@ -57,38 +57,28 @@ class MLTimeoutError(Exception):
     pass
 
 
-def with_timeout(timeout_seconds=ML_TIMEOUT_SECONDS):
-    """Decorator that adds timeout protection to ML endpoint functions.
+def run_with_timeout(func, *args, timeout_seconds=ML_TIMEOUT_SECONDS, **kwargs):
+    """Run an ML operation with a timeout, raising MLTimeoutError on expiry.
 
-    Returns HTTP 504 if the operation exceeds the timeout.
-    On Windows, uses a simple try/except wrapper (signal.alarm not available).
+    Executes `func` on a worker thread so request handling stays on the Flask
+    request thread and works identically on Unix and Windows.
     """
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        future = executor.submit(func, *args, **kwargs)
+        try:
+            return future.result(timeout=timeout_seconds)
+        except FuturesTimeoutError as exc:
+            raise MLTimeoutError(
+                f"Operation timed out after {timeout_seconds} seconds"
+            ) from exc
+
+
+def with_timeout(timeout_seconds=ML_TIMEOUT_SECONDS):
+    """Decorator that runs the wrapped function via run_with_timeout."""
     def decorator(f):
         @wraps(f)
         def wrapper(*args, **kwargs):
-            if hasattr(signal, 'SIGALRM'):
-                def handler(signum, frame):
-                    raise MLTimeoutError(
-                        f"Operation timed out after {timeout_seconds} seconds"
-                    )
-                old_handler = signal.signal(signal.SIGALRM, handler)
-                signal.alarm(timeout_seconds)
-                try:
-                    result = f(*args, **kwargs)
-                finally:
-                    signal.alarm(0)
-                    signal.signal(signal.SIGALRM, old_handler)
-                return result
-            else:
-                # Windows fallback: use ThreadPoolExecutor for timeout
-                with ThreadPoolExecutor(max_workers=1) as executor:
-                    future = executor.submit(f, *args, **kwargs)
-                    try:
-                        return future.result(timeout=timeout_seconds)
-                    except FuturesTimeoutError:
-                        raise MLTimeoutError(
-                            f"Operation timed out after {timeout_seconds} seconds"
-                        )
+            return run_with_timeout(f, *args, timeout_seconds=timeout_seconds, **kwargs)
         return wrapper
     return decorator
 
@@ -100,7 +90,6 @@ def process_input_text(input_text, use_mediawiki):
 
 
 @app.route("/get_mcq", methods=["POST"])
-@with_timeout()
 def get_mcq():
     data = request.get_json()
     if not data or not data.get("input_text"):
@@ -109,20 +98,23 @@ def get_mcq():
     use_mediawiki = data.get("use_mediawiki", 0)
     max_questions = data.get("max_questions", 4)
     try:
-        input_text = process_input_text(input_text, use_mediawiki)
-        output = MCQGen.generate_mcq(
-            {"input_text": input_text, "max_questions": max_questions}
-        )
+        def _run():
+            processed = process_input_text(input_text, use_mediawiki)
+            return MCQGen.generate_mcq(
+                {"input_text": processed, "max_questions": max_questions}
+            )
+
+        output = run_with_timeout(_run)
         questions = output["questions"]
         return jsonify({"output": questions})
     except MLTimeoutError:
         return jsonify({"error": "Request timed out. The model took too long to respond."}), 504
-    except Exception:
+    except Exception as e:
+        app.logger.exception("Error in /get_mcq: %s", e)
         return jsonify({"error": "An internal server error occurred."}), 500
 
 
 @app.route("/get_boolq", methods=["POST"])
-@with_timeout()
 def get_boolq():
     data = request.get_json()
     if not data or not data.get("input_text"):
@@ -131,20 +123,23 @@ def get_boolq():
     use_mediawiki = data.get("use_mediawiki", 0)
     max_questions = data.get("max_questions", 4)
     try:
-        input_text = process_input_text(input_text, use_mediawiki)
-        output = BoolQGen.generate_boolq(
-            {"input_text": input_text, "max_questions": max_questions}
-        )
+        def _run():
+            processed = process_input_text(input_text, use_mediawiki)
+            return BoolQGen.generate_boolq(
+                {"input_text": processed, "max_questions": max_questions}
+            )
+
+        output = run_with_timeout(_run)
         boolean_questions = output["Boolean_Questions"]
         return jsonify({"output": boolean_questions})
     except MLTimeoutError:
         return jsonify({"error": "Request timed out. The model took too long to respond."}), 504
-    except Exception:
+    except Exception as e:
+        app.logger.exception("Error in /get_boolq: %s", e)
         return jsonify({"error": "An internal server error occurred."}), 500
 
 
 @app.route("/get_shortq", methods=["POST"])
-@with_timeout()
 def get_shortq():
     data = request.get_json()
     if not data or not data.get("input_text"):
@@ -153,15 +148,19 @@ def get_shortq():
     use_mediawiki = data.get("use_mediawiki", 0)
     max_questions = data.get("max_questions", 4)
     try:
-        input_text = process_input_text(input_text, use_mediawiki)
-        output = ShortQGen.generate_shortq(
-            {"input_text": input_text, "max_questions": max_questions}
-        )
+        def _run():
+            processed = process_input_text(input_text, use_mediawiki)
+            return ShortQGen.generate_shortq(
+                {"input_text": processed, "max_questions": max_questions}
+            )
+
+        output = run_with_timeout(_run)
         questions = output["questions"]
         return jsonify({"output": questions})
     except MLTimeoutError:
         return jsonify({"error": "Request timed out. The model took too long to respond."}), 504
-    except Exception:
+    except Exception as e:
+        app.logger.exception("Error in /get_shortq: %s", e)
         return jsonify({"error": "An internal server error occurred."}), 500
 
 
