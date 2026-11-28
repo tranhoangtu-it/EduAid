@@ -280,3 +280,126 @@ def test_get_content_and_get_transcript_timeout_and_validation():
     assert client.get("/getTranscript").status_code == 400
     with patch.object(server.subprocess, "run", side_effect=server.subprocess.TimeoutExpired("yt-dlp", 1)):
         assert client.get("/getTranscript?videoId=abc123").status_code == 504
+
+
+@pytest.mark.parametrize("bad_input", [42, True, ["text"], {"nested": "x"}, "   ", ""])
+def test_llm_route_rejects_non_string_and_blank_input_text_before_submit(bad_input):
+    server = _load_server_module()
+    called = threading.Event()
+    server.llm_generator.generate_short_questions = lambda *a, **kw: called.set()
+
+    client = server.app.test_client()
+    resp = client.post("/get_shortq_llm", json={"input_text": bad_input})
+    assert resp.status_code == 400
+    assert not called.is_set()
+
+
+def test_supervised_worker_terminates_non_cooperative_loop_and_frees_slot():
+    server = _load_server_module()
+    exited = threading.Event()
+
+    def uncooperative_spin():
+        try:
+            while True:
+                time.sleep(0.01)
+        finally:
+            exited.set()
+
+    with patch.object(server, "ML_CANCEL_GRACE_SECONDS", 0.03):
+        with pytest.raises(server.MLTimeoutError):
+            server.run_with_timeout(uncooperative_spin, timeout_seconds=0.03)
+        assert exited.wait(timeout=1.5)
+
+    for _ in range(server.ML_MAX_CONCURRENT_WORKERS):
+        assert server.run_with_timeout(lambda: "ok", timeout_seconds=1.0) == "ok"
+
+
+def _load_llm_generator_class():
+    import importlib.util
+
+    llama_mod = types.ModuleType("llama_cpp")
+    llama_mod.Llama = MagicMock()
+    llm_path = BACKEND_DIR / "Generator" / "llm_generator.py"
+    spec = importlib.util.spec_from_file_location("test_llm_generator_mod", llm_path)
+    mod = importlib.util.module_from_spec(spec)
+    with patch.dict(sys.modules, {"llama_cpp": llama_mod}):
+        assert spec.loader is not None
+        spec.loader.exec_module(mod)
+        return mod.LLMQuestionGenerator
+
+
+def test_llm_generator_serialises_completions_and_respects_cancel_check():
+    server = _load_server_module()
+    LLMGen = _load_llm_generator_class()
+    gen = LLMGen()
+
+    active = 0
+    max_active = 0
+    counter_lock = threading.Lock()
+    first_entered = threading.Event()
+    release_first = threading.Event()
+
+    def create_chat_completion(**_kwargs):
+        nonlocal active, max_active
+        with counter_lock:
+            active += 1
+            max_active = max(max_active, active)
+        first_entered.set()
+        release_first.wait(timeout=1.0)
+        with counter_lock:
+            active -= 1
+        return {
+            "choices": [
+                {"message": {"content": '[{"question": "Q?", "answer": "A"}]'}}
+            ]
+        }
+
+    gen.llm = types.SimpleNamespace(create_chat_completion=create_chat_completion)
+
+    t1 = threading.Thread(
+        target=lambda: gen.generate_short_questions("hello world", max_questions=1),
+        daemon=True,
+    )
+    t1.start()
+    assert first_entered.wait(timeout=1.0)
+
+    cancel_flag = threading.Event()
+
+    def check():
+        if cancel_flag.is_set():
+            raise server.MLTimeoutError("cancelled")
+
+    timer = threading.Timer(0.06, cancel_flag.set)
+    timer.start()
+    try:
+        with pytest.raises(server.MLTimeoutError):
+            gen.generate_short_questions("hello world", max_questions=1, cancel_check=check)
+    finally:
+        timer.cancel()
+        release_first.set()
+        t1.join(timeout=1.0)
+
+    assert max_active == 1
+
+    # Stage cancellation stops between MCQ -> Boolean -> Short stages.
+    stage_calls = []
+
+    def staged_completion(**kwargs):
+        stage_calls.append(len(stage_calls))
+        if len(stage_calls) == 1:
+            cancel_flag.set()
+        return {
+            "choices": [
+                {
+                    "message": {
+                        "content": '[{"question": "Q?", "options": ["A) 1", "B) 2", "C) 3", "D) 4"], "correct_answer": "A"}]'
+                    }
+                }
+            ]
+        }
+
+    cancel_flag.clear()
+    gen.llm = types.SimpleNamespace(create_chat_completion=staged_completion)
+    with pytest.raises(server.MLTimeoutError):
+        gen.generate_all_questions("hello world", 1, 1, 1, cancel_check=check)
+    assert stage_calls == [0]

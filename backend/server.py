@@ -5,10 +5,11 @@ import nltk
 import subprocess
 import os
 import atexit
+import ctypes
 import glob
+import inspect
 import signal
 import threading
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from functools import wraps
 
 from sklearn.metrics.pairwise import cosine_similarity
@@ -53,14 +54,129 @@ llm_generator = LLMQuestionGenerator()
 
 ML_TIMEOUT_SECONDS = 120
 ML_MAX_CONCURRENT_WORKERS = 4
+ML_CANCEL_GRACE_SECONDS = 1.0
 
-_ml_executor = ThreadPoolExecutor(
-    max_workers=ML_MAX_CONCURRENT_WORKERS,
-    thread_name_prefix="eduaid-ml",
-)
 _ml_inflight_slots = threading.BoundedSemaphore(ML_MAX_CONCURRENT_WORKERS)
 _active_cancel_event = threading.local()
-atexit.register(_ml_executor.shutdown, wait=False, cancel_futures=True)
+_active_ops_lock = threading.Lock()
+_active_ops = set()
+
+
+def _async_raise_in_thread(thread_id, exc_type):
+    """Inject an exception into a running Python worker thread to unwind hung code."""
+    res = ctypes.pythonapi.PyThreadState_SetAsyncExc(
+        ctypes.c_ulong(thread_id),
+        ctypes.py_object(exc_type),
+    )
+    if res > 1:
+        ctypes.pythonapi.PyThreadState_SetAsyncExc(ctypes.c_ulong(thread_id), None)
+        return False
+    return res == 1
+
+
+class _SupervisedOperation:
+    """Runs a single ML task on a supervised worker thread with completion callbacks."""
+
+    def __init__(self, func, args, kwargs, cancel_event):
+        self.func = func
+        self.args = args
+        self.kwargs = kwargs
+        self.cancel_event = cancel_event
+        self._done = threading.Event()
+        self._lock = threading.Lock()
+        self._callbacks = []
+        self._completed = False
+        self._result = None
+        self._exc = None
+        self._thread = threading.Thread(
+            target=self._run,
+            name="eduaid-ml-worker",
+            daemon=True,
+        )
+
+    def add_done_callback(self, callback):
+        run_now = False
+        with self._lock:
+            if self._completed:
+                run_now = True
+            else:
+                self._callbacks.append(callback)
+        if run_now:
+            callback(self)
+
+    def _notify_done(self):
+        with self._lock:
+            if self._completed:
+                return
+            self._completed = True
+            callbacks = list(self._callbacks)
+            self._callbacks.clear()
+        self._done.set()
+        for callback in callbacks:
+            try:
+                callback(self)
+            except Exception:
+                app.logger.exception("Error in worker completion callback")
+
+    def _run(self):
+        prev_event = getattr(_active_cancel_event, "event", None)
+        _active_cancel_event.event = self.cancel_event
+        try:
+            check_operation_cancelled()
+            self._result = self.func(*self.args, **self.kwargs)
+        except BaseException as exc:
+            self._exc = exc
+        finally:
+            _active_cancel_event.event = prev_event
+            with _active_ops_lock:
+                _active_ops.discard(self)
+            self._notify_done()
+
+    def start(self):
+        with _active_ops_lock:
+            _active_ops.add(self)
+        self._thread.start()
+
+    def wait(self, timeout):
+        return self._done.wait(timeout=timeout)
+
+    def result(self):
+        if self._exc is not None:
+            raise self._exc
+        return self._result
+
+    def terminate_after_grace(self, grace_seconds=None):
+        grace = ML_CANCEL_GRACE_SECONDS if grace_seconds is None else grace_seconds
+        self.cancel_event.set()
+
+        def _supervise():
+            if self._done.wait(timeout=grace):
+                return
+            for _ in range(20):
+                if self._done.is_set() or not self._thread.is_alive():
+                    break
+                tid = self._thread.ident
+                if tid is not None:
+                    _async_raise_in_thread(tid, MLTimeoutError)
+                if self._done.wait(timeout=0.05):
+                    break
+
+        watcher = threading.Thread(
+            target=_supervise,
+            name="eduaid-ml-supervisor",
+            daemon=True,
+        )
+        watcher.start()
+
+
+def _cancel_active_ops():
+    with _active_ops_lock:
+        ops = list(_active_ops)
+    for op in ops:
+        op.cancel_event.set()
+
+
+atexit.register(_cancel_active_ops)
 
 
 class MLTimeoutError(Exception):
@@ -80,41 +196,37 @@ def check_operation_cancelled():
         raise MLTimeoutError("Operation cancelled after timeout")
 
 
-def run_with_timeout(func, *args, timeout_seconds=ML_TIMEOUT_SECONDS, **kwargs):
-    """Run an ML operation with a timeout and cooperative cancellation.
+llm_generator._cancel_hook = check_operation_cancelled
 
-    Executes `func` on a bounded shared executor so timed-out requests return
-    promptly without blocking in `shutdown(wait=True)`. Signals per-operation
-    cancellation on timeout and releases the concurrency slot only when the
-    worker actually finishes via its completion callback.
+
+def run_with_timeout(func, *args, timeout_seconds=None, **kwargs):
+    """Run an ML operation on a supervised worker with bounded timeout.
+
+    Strictly limits active workers with `_ml_inflight_slots`, signals
+    per-operation cancellation on timeout, and forcibly terminates stuck Python
+    workers after `ML_CANCEL_GRACE_SECONDS`. Slots are released exclusively via
+    the worker completion callback once the thread actually exits.
     """
+    if timeout_seconds is None:
+        timeout_seconds = ML_TIMEOUT_SECONDS
     if not _ml_inflight_slots.acquire(blocking=False):
         raise MLTimeoutError("ML worker pool is saturated by timed-out operations")
     cancel_event = threading.Event()
-
-    def _run_with_cancel():
-        prev_event = getattr(_active_cancel_event, "event", None)
-        _active_cancel_event.event = cancel_event
-        try:
-            check_operation_cancelled()
-            return func(*args, **kwargs)
-        finally:
-            _active_cancel_event.event = prev_event
-
+    op = _SupervisedOperation(func, args, kwargs, cancel_event)
+    op.add_done_callback(lambda _op: _ml_inflight_slots.release())
     try:
-        future = _ml_executor.submit(_run_with_cancel)
+        op.start()
     except Exception:
+        with _active_ops_lock:
+            _active_ops.discard(op)
         _ml_inflight_slots.release()
         raise
-    future.add_done_callback(lambda _future: _ml_inflight_slots.release())
-    try:
-        return future.result(timeout=timeout_seconds)
-    except FuturesTimeoutError as exc:
-        cancel_event.set()
-        future.cancel()
+    if not op.wait(timeout_seconds):
+        op.terminate_after_grace()
         raise MLTimeoutError(
             f"Operation timed out after {timeout_seconds} seconds"
-        ) from exc
+        )
+    return op.result()
 
 
 def with_timeout(timeout_seconds=ML_TIMEOUT_SECONDS):
@@ -137,8 +249,9 @@ def process_input_text(input_text, use_mediawiki):
 
 def _parse_input_text_payload():
     data = request.get_json(silent=True)
-    if not isinstance(data, dict) or not data.get("input_text"):
-        return None, (jsonify({"error": "input_text is required"}), 400)
+    input_text = data.get("input_text") if isinstance(data, dict) else None
+    if not isinstance(input_text, str) or not input_text.strip():
+        return None, (jsonify({"error": "input_text must be a non-empty string"}), 400)
     return data, None
 
 
@@ -234,7 +347,16 @@ def _run_llm_route(route_name, method_name, build_args):
 
     def _run():
         processed = process_input_text(input_text, use_mediawiki)
-        questions = getattr(llm_generator, method_name)(processed, *build_args(data))
+        method = getattr(llm_generator, method_name)
+        args = build_args(data)
+        try:
+            accepts_cancel = "cancel_check" in inspect.signature(method).parameters
+        except (TypeError, ValueError):
+            accepts_cancel = False
+        if accepts_cancel:
+            questions = method(processed, *args, cancel_check=check_operation_cancelled)
+        else:
+            questions = method(processed, *args)
         check_operation_cancelled()
         return questions
 
