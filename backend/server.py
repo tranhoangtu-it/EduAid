@@ -4,8 +4,10 @@ from pprint import pprint
 import nltk
 import subprocess
 import os
+import atexit
 import glob
 import signal
+import threading
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from functools import wraps
 
@@ -50,6 +52,14 @@ llm_generator = LLMQuestionGenerator()
 
 
 ML_TIMEOUT_SECONDS = 120
+ML_MAX_CONCURRENT_WORKERS = 4
+
+_ml_executor = ThreadPoolExecutor(
+    max_workers=ML_MAX_CONCURRENT_WORKERS,
+    thread_name_prefix="eduaid-ml",
+)
+_ml_inflight_slots = threading.BoundedSemaphore(ML_MAX_CONCURRENT_WORKERS)
+atexit.register(_ml_executor.shutdown, wait=False, cancel_futures=True)
 
 
 class MLTimeoutError(Exception):
@@ -60,17 +70,25 @@ class MLTimeoutError(Exception):
 def run_with_timeout(func, *args, timeout_seconds=ML_TIMEOUT_SECONDS, **kwargs):
     """Run an ML operation with a timeout, raising MLTimeoutError on expiry.
 
-    Executes `func` on a worker thread so request handling stays on the Flask
-    request thread and works identically on Unix and Windows.
+    Executes `func` on a bounded shared executor so timed-out requests return
+    promptly without blocking in `shutdown(wait=True)`, while limiting
+    outstanding timed-out worker concurrency.
     """
-    with ThreadPoolExecutor(max_workers=1) as executor:
-        future = executor.submit(func, *args, **kwargs)
-        try:
-            return future.result(timeout=timeout_seconds)
-        except FuturesTimeoutError as exc:
-            raise MLTimeoutError(
-                f"Operation timed out after {timeout_seconds} seconds"
-            ) from exc
+    if not _ml_inflight_slots.acquire(blocking=False):
+        raise MLTimeoutError("ML worker pool is saturated by timed-out operations")
+    try:
+        future = _ml_executor.submit(func, *args, **kwargs)
+    except Exception:
+        _ml_inflight_slots.release()
+        raise
+    future.add_done_callback(lambda _future: _ml_inflight_slots.release())
+    try:
+        return future.result(timeout=timeout_seconds)
+    except FuturesTimeoutError as exc:
+        future.cancel()
+        raise MLTimeoutError(
+            f"Operation timed out after {timeout_seconds} seconds"
+        ) from exc
 
 
 def with_timeout(timeout_seconds=ML_TIMEOUT_SECONDS):
