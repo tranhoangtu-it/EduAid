@@ -175,3 +175,108 @@ def test_ml_endpoints_return_504_promptly_on_timeout(path):
     finally:
         release_worker.set()
         time.sleep(0.05)
+
+
+def test_cooperative_cancellation_stops_multistep_worker_and_frees_slot():
+    server = _load_server_module()
+    step_one_started = threading.Event()
+    step_two_ran = threading.Event()
+    proceed = threading.Event()
+
+    def multistep_worker():
+        step_one_started.set()
+        proceed.wait(timeout=2.0)
+        server.check_operation_cancelled()
+        step_two_ran.set()
+        return "finished"
+
+    with pytest.raises(server.MLTimeoutError):
+        server.run_with_timeout(multistep_worker, timeout_seconds=0.03)
+    assert step_one_started.wait(timeout=1.0)
+    proceed.set()
+    time.sleep(0.05)
+    assert not step_two_ran.is_set()
+    assert server.run_with_timeout(lambda: "ok", timeout_seconds=1.0) == "ok"
+
+
+@pytest.mark.parametrize(
+    ("path", "payload", "obj_attr", "expected_key", "expected_val"),
+    [
+        ("/get_problems", {"input_text": "hello"}, None, "output_mcq", {"questions": [{"q": 1}]}),
+        ("/get_mcq_answer", {"input_text": "ctx", "input_question": ["q1"], "input_options": [["a", "b"]]}, None, "output", ["a"]),
+        ("/get_shortq_answer", {"input_text": "ctx", "input_question": ["q1"]}, None, "output", ["a"]),
+        ("/get_boolean_answer", {"input_text": "ctx", "input_question": ["q1"]}, None, "output", ["True"]),
+        ("/get_shortq_llm", {"input_text": "hello"}, None, "output", [{"question": "q", "answer": "a"}]),
+        ("/get_mcq_llm", {"input_text": "hello"}, None, "output", [{"question": "q"}]),
+        ("/get_boolq_llm", {"input_text": "hello"}, None, "output", [{"question": "q"}]),
+        ("/get_problems_llm", {"input_text": "hello"}, None, "output", [{"question": "q"}]),
+        ("/get_shortq_hard", {"input_text": "hello", "input_question": 1}, None, "output", [{"question": "harder"}]),
+        ("/get_mcq_hard", {"input_text": "hello", "input_question": 1}, None, "output", [{"question": "harder"}]),
+        ("/get_boolq_hard", {"input_text": "hello", "input_question": 1}, None, "output", ["harder"]),
+    ],
+)
+def test_all_ml_routes_validate_input_and_handle_200_and_504(
+    path, payload, obj_attr, expected_key, expected_val
+):
+    server = _load_server_module()
+    server.MCQGen.generate_mcq = lambda _p: {"questions": [{"q": 1}]}
+    server.BoolQGen.generate_boolq = lambda _p: {"Boolean_Questions": ["q1"]}
+    server.ShortQGen.generate_shortq = lambda _p: {"questions": [{"q": 1}]}
+    server.qa_model = lambda question, context: {"answer": "alpha"}
+
+    class _FakeArray:
+        def __getitem__(self, idx):
+            return self
+
+        def reshape(self, *args):
+            return self
+
+        def flatten(self):
+            return self
+
+        def argmax(self):
+            return 0
+
+    server.TfidfVectorizer = lambda: types.SimpleNamespace(
+        fit_transform=lambda _items: types.SimpleNamespace(toarray=lambda: _FakeArray())
+    )
+    server.cosine_similarity = lambda _a, _b: _FakeArray()
+    server.answer.predict_boolean_answer = lambda _p: True
+    server.llm_generator.generate_short_questions = lambda _t, _n: [{"question": "q", "answer": "a"}]
+    server.llm_generator.generate_mcq_questions = lambda _t, _n: [{"question": "q"}]
+    server.llm_generator.generate_boolean_questions = lambda _t, _n: [{"question": "q"}]
+    server.llm_generator.generate_all_questions = lambda _t, _m, _b, _s: [{"question": "q"}]
+    server.qg.generate = lambda **kw: (
+        ["q1"] if kw.get("answer_style") == "true_false" else [{"question": "q1"}]
+    )
+    server.make_question_harder = lambda _q: "harder"
+
+    client = server.app.test_client()
+    bad = client.post(path, json={})
+    assert bad.status_code == 400
+    assert "error" in bad.get_json()
+
+    ok = client.post(path, json=payload)
+    assert ok.status_code == 200
+    expected = ["alpha"] if path == "/get_shortq_answer" else expected_val
+    assert ok.get_json()[expected_key] == expected
+
+    with patch.object(server, "run_with_timeout", side_effect=server.MLTimeoutError("timeout")):
+        timed_out = client.post(path, json=payload)
+        assert timed_out.status_code == 504
+
+
+def test_get_content_and_get_transcript_timeout_and_validation():
+    server = _load_server_module()
+    server.docs_service.get_document_content = lambda _url: "doc text"
+    client = server.app.test_client()
+
+    assert client.post("/get_content", json={}).status_code == 400
+    assert client.post("/get_content", json={"document_url": "https://docs.google.com/document/d/1"}).get_json() == "doc text"
+
+    with patch.object(server, "run_with_timeout", side_effect=server.MLTimeoutError("timeout")):
+        assert client.post("/get_content", json={"document_url": "https://docs.google.com/document/d/1"}).status_code == 504
+
+    assert client.get("/getTranscript").status_code == 400
+    with patch.object(server.subprocess, "run", side_effect=server.subprocess.TimeoutExpired("yt-dlp", 1)):
+        assert client.get("/getTranscript?videoId=abc123").status_code == 504

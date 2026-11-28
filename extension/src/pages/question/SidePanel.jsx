@@ -3,6 +3,7 @@ import ReactDOM from "react-dom";
 import { PDFDocument } from 'pdf-lib';
 import "../../index.css";
 import logo from "../../assets/aossie_logo.webp";
+import { fetchWithTimeout } from "../../utils/fetchWithTimeout";
 
 function SidePanel() {
   const [qaPairs, setQaPairs] = useState([]);
@@ -102,7 +103,7 @@ function SidePanel() {
   }, []);
 
   const generateGoogleForm = async () => {
-    const response = await fetch("http://localhost:5000/generate_gform", {
+    const response = await fetchWithTimeout("http://localhost:5000/generate_gform", {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
